@@ -1,0 +1,22 @@
+title = "PocketIntel secret checks"
+
+[extend]
+useDefault = true
+
+# Store review instructions often put the account and password on separate
+# lines. Match Markdown list/table fields, standalone Password labels and
+# explicit reviewer assignments. Avoid ordinary indented "password: variable"
+# properties in application code. No entropy threshold for human passwords.
+[[rules]]
+id = "reviewer-password"
+description = "Possible store review password"
+keywords = ["password", "passwd", "pwd"]
+regex = '''(?im)(?:^[ \t]*[-+*|][ \t]+[`*]{0,2}(?:password|passwd|pwd)|^[ \t]*[`*]{0,2}(?-i:Password|PASSWORD)|(?:\b|_)(?:app[ _-]*)?(?:review(?:er)?|demo)[ _-]*(?:password|passwd|pwd))["'`*]{0,2}[ \t]*[:=|][ \t]*[*]{0,2}[ \t]*["'`]?([^\s<>"'`][^\s]{7,})'''
+secretGroup = 1
+
+# Omit only recognizable placeholders and references, never entire files.
+[[rules.allowlists]]
+regexes = [
+  '''(?i)^(?:\[?redacted\]?|\[?placeholder\]?|\*+|your[_-]password)["'`*]*[,;]?$''',
+  '''^(?:\$\{[A-Za-z_][A-Za-z_0-9]*\}|\$[A-Za-z_][A-Za-z_0-9]*|op://.+)["'`]*[,;]?$'''
+]

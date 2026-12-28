@@ -1,0 +1,96 @@
+#!/bin/sh
+# WeaveHub managed secret hook
+set -eu
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+export PATH
+
+stop() {
+    echo "WeaveHub secret check blocked Git. $1" >&2
+    exit 1
+}
+
+scan() {
+    command -v gitleaks >/dev/null || stop "Install Gitleaks and check your PATH."
+    # The CLI loads .gitleaksignore from the target even with an explicit -i.
+    [ ! -e .gitleaksignore ] && [ ! -L .gitleaksignore ] || stop "Remove .gitleaksignore."
+    # Never print scanner output. Even with redaction, errors may contain raw input.
+    # Some Git failures surface only as error logs with a zero exit status.
+    status=0
+    errors=$(gitleaks git --config "$rules" --no-banner --no-color --log-level=error \
+        --redact=100 --ignore-gitleaks-allow --exit-code=42 "$@" . </dev/null 2>&1) || status=$?
+    if [ "$status" = 42 ]; then
+        stop "Possible credential found. Remove it from the index or outgoing commits. See docs/secret-scanning.md."
+    fi
+    [ "$status" = 0 ] && [ -z "$errors" ] || stop "Gitleaks failed. Check Git history and reinstall the hooks."
+}
+
+# Direct SSH pushes to the same GitHub repo can use an HTTPS origin's
+# tracking ref. An unrelated destination must not inherit this exclusion.
+github_repo() {
+    case "$1" in
+        git@*:*) address=${1#git@}; address=${address%%:*}/${address#*:} ;;
+        https://*|ssh://*)
+            address=${1#*://}
+            host=${address%%/*}
+            address=${host##*@}/${address#*/}
+            ;;
+        *) return 0 ;;
+    esac
+    address=$(printf '%s' "$address" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    case "$address" in
+        github.com/*/*) address=${address%/}; printf '%s' "${address%.git}" ;;
+    esac
+}
+
+new_base() {
+    # Match the actual push destination to the fetch URL, including pushurl
+    # overrides. Never trust an unrelated remote's tracking refs.
+    if git remote get-url -- "$1" >/dev/null 2>&1; then
+        remote=$1
+    else
+        remote=origin
+    fi
+    fetch=$(git remote get-url -- "$remote" 2>/dev/null) || return 0
+    if [ "$fetch" != "$2" ]; then
+        repo=$(github_repo "$2")
+        [ -n "$repo" ] && [ "$repo" = "$(github_repo "$fetch")" ] || return 0
+    fi
+    # A clone normally records the remote default branch in <remote>/HEAD.
+    # Some manually configured clones have only a tracking ref for main.
+    ref="refs/remotes/$remote"
+    branch=$(git symbolic-ref --quiet "$ref/HEAD" 2>/dev/null || printf '%s/main' "$ref")
+    case "$branch" in
+        "$ref"/*) git rev-parse --quiet --verify --end-of-options "$branch^{commit}" || : ;;
+    esac
+}
+
+here=$(dirname "$0")
+rules="$here/weavehub-rules.toml"
+# Direct runs from the source directory are useful for testing rule changes.
+if [ "${here##*/}" = .githooks ]; then rules="$here/weavehub-gitleaks.toml"; fi
+if [ "$1" = staged ]; then
+    scan --pre-commit --staged
+    exit 0
+fi
+
+# Git supplies one line per ref. Use object IDs, never ref names, in log options.
+while read -r _ tip _ old; do
+    case "$tip" in
+        *[!0]*) ;;
+        *) continue ;; # deletion
+    esac
+    commit=$(git rev-parse --quiet --verify --end-of-options "$tip^{commit}") ||
+        stop "Cannot resolve outgoing commit."
+    case "$old" in
+        *[!0]*)
+            base=$(git rev-parse --quiet --verify --end-of-options "$old^{commit}") ||
+                stop "Remote history missing. Fetch before pushing."
+            ;;
+        *)
+            # New branch or tag. Exclude commits already on the remote mainline.
+            # Without a tracking ref the entire reachable history is outgoing.
+            base=$(new_base "$2" "$3")
+            ;;
+    esac
+    scan "--log-opts=--no-ext-diff --no-textconv --diff-merges=first-parent ${base:+$base..}$commit"
+done
